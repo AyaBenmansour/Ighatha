@@ -1,0 +1,26 @@
+{
+  "_comment": "Shared synthetic end-to-end scenario for the UI, mobile and backend developers (README §9). All names and places are fictional.",
+  "warehouses": [
+    {"name": "Atlas depot", "org": "Atlas Association (demo)", "stock": {"water_kit": 1, "blanket": 6},
+     "coverage": {"School Quarter": 1, "Hall Quarter": 2}},
+    {"name": "Amel depot", "org": "Amel Association (demo)", "stock": {"water_kit": 1},
+     "coverage": {"School Quarter": 3, "Hall Quarter": null}}
+  ],
+  "steps": [
+    {"step": 1, "actor": "gateway gw-A", "action": "mesh event", "fixture": "mesh_school_water.json"},
+    {"step": 2, "actor": "gateway gw-B", "action": "replay same event", "fixture": "mesh_school_water.json",
+     "expect": "same incident, result=duplicate"},
+    {"step": 3, "actor": "public form", "action": "POST /api/v1/intake/requests",
+     "body": {"text": "في القاعة نحتاجو un kit d'eau و10 بطانيات", "location": {"area": "Hall Quarter"},
+              "needs": []}},
+    {"step": 4, "actor": "coord", "action": "triage both at equal priority (high); confirm lines water_kit×1 (school), water_kit×1 + blanket×10 (hall)"},
+    {"step": 5, "actor": "coord", "action": "POST /api/v1/plans/preview item=water_kit",
+     "expect": {"baseline_needs_fully_planned": 1, "proposed_needs_fully_planned": 2,
+                "proposed": {"school": "Amel depot", "hall": "Atlas depot"}}},
+    {"step": 6, "actor": "coord", "action": "approve proposed plan", "expect": {"deliveries": 0}},
+    {"step": 7, "actor": "coord", "action": "assign vol.amel → school, vol.atlas → hall"},
+    {"step": 8, "actor": "vol.amel / vol.atlas", "action": "accept, deliver 1 water kit each"},
+    {"step": 9, "actor": "coord + vol.atlas", "action": "reserve 6 blankets from Atlas, deliver 6"},
+    {"step": 10, "expect": {"water_kits_delivered": 2, "blankets_outstanding_hall": 4, "hall_incident_open": true}}
+  ]
+}

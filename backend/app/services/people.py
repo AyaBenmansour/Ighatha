@@ -1,0 +1,284 @@
+"""Volunteers, verified skills, eligibility, assignment and responder task transitions."""
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from ..errors import AppError, conflict, invalid, not_found
+from ..models import (
+    ACTIVE_TASK_STATES,
+    Area,
+    Incident,
+    Need,
+    Organization,
+    Task,
+    User,
+    Volunteer,
+    VolunteerSkill,
+    utcnow,
+)
+from ..schemas import AssignIn, TaskTransitionIn, VolunteerPatchIn
+from .auth import Principal, require_incident_coordinator
+from .common import audit, bump, check_version
+from .incidents import _reservations_view, lock_incident, serialize_need, touch
+from .ledger import quantities_for
+
+SKILLS = ("delivery", "driving", "first_aid", "assessment", "repair", "childcare")
+CATEGORY_SKILL = {"transport": "driving", "health": "first_aid", "livelihood": "repair"}
+
+
+def _workloads(db: Session, ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
+    if not ids:
+        return {}
+    return dict(
+        db.execute(
+            select(Task.assignee_id, func.count())
+            .where(Task.assignee_id.in_(ids), Task.state.in_(ACTIVE_TASK_STATES))
+            .group_by(Task.assignee_id)
+        ).all()
+    )
+
+
+def list_volunteers(db: Session, p: Principal, incident_id: uuid.UUID | None, skill: str | None) -> list[dict[str, Any]]:
+    """Coordinator view; with an incident, eligible responders first, ranked by workload."""
+    p.require_coordinator()
+    inc = None
+    if incident_id:
+        inc = db.get(Incident, incident_id)
+        if inc is None:
+            raise not_found("incident")
+        require_incident_coordinator(db, p, inc)
+    rows = db.execute(
+        select(Volunteer, User)
+        .join(User, User.id == Volunteer.user_id)
+        .where(Volunteer.org_id.in_(p.coordinator_orgs), User.status == "active")
+        .order_by(User.display_name)
+    ).all()
+    ids = [v.id for v, _ in rows]
+    load = _workloads(db, ids)
+    skills: dict[uuid.UUID, list[VolunteerSkill]] = {}
+    for s in db.execute(select(VolunteerSkill).where(VolunteerSkill.volunteer_id.in_(ids))).scalars():
+        skills.setdefault(s.volunteer_id, []).append(s)
+    areas = {a.id: a for a in db.execute(select(Area)).scalars()}
+    orgs = {o.id: o.name for o in db.execute(select(Organization)).scalars()}
+    out = []
+    for v, u in rows:
+        active = load.get(v.id, 0)
+        reasons = []
+        if inc is not None:
+            want = skill or "delivery"
+            if not any(s.skill == want and s.verified for s in skills.get(v.id, [])):
+                reasons.append("skill_not_verified")
+            if not v.available:
+                reasons.append("unavailable")
+            if active >= v.capacity:
+                reasons.append("at_capacity")
+            if inc.area_id is None:
+                reasons.append("incident_area_unknown")
+            elif v.area_id != inc.area_id:
+                reasons.append("outside_service_area")
+        out.append({
+            "id": v.id, "user_id": u.id, "name": u.display_name, "org": orgs.get(v.org_id),
+            "org_id": v.org_id, "area": {"id": v.area_id, "name": areas[v.area_id].name} if v.area_id in areas else None,
+            "available": v.available, "capacity": v.capacity, "active_tasks": active,
+            "skills": [{"skill": s.skill, "verified": s.verified} for s in skills.get(v.id, [])],
+            "eligible": inc is not None and not reasons, "ineligible_reasons": reasons,
+            "version": v.version,
+        })
+    if inc is not None:
+        out.sort(key=lambda r: (not r["eligible"], r["active_tasks"], r["name"]))
+    return out
+
+
+def assign(db: Session, p: Principal, incident_id: uuid.UUID, data: AssignIn) -> Task:
+    """Assign a lead (or support) responder. Capacity and eligibility are checked under lock."""
+    inc = lock_incident(db, incident_id)
+    require_incident_coordinator(db, p, inc)
+    check_version(inc, data.expected_version)
+    if inc.state in ("RESOLVED", "CANCELLED") or inc.cancellation_status != "none":
+        raise conflict("incident_closed", "This incident is closed or being cancelled.")
+    if inc.reviewed_severity is None or inc.needs_review:
+        raise conflict("not_triaged", "Review urgency and needs before assigning a responder.")
+    need = None
+    if data.need_id:
+        need = db.get(Need, data.need_id)
+        if need is None or need.incident_id != inc.id:
+            raise invalid("Unknown need line", {"need_id": "unknown"})
+    # Replace an active primary only with an explicit, recorded reason.
+    current = db.execute(
+        select(Task).where(Task.incident_id == inc.id, Task.role == "primary",
+                           Task.state.in_(ACTIVE_TASK_STATES)).with_for_update()
+    ).scalar_one_or_none()
+    if data.role == "primary" and current is not None:
+        if not data.reason:
+            raise conflict("already_assigned", "A lead responder is active. Give a reason to reassign.")
+        current.state = "cancelled"
+        current.reason = f"reassigned: {data.reason}"
+        current.updated_at = utcnow()
+        bump(current)
+        db.flush()
+    vol = db.execute(select(Volunteer).where(Volunteer.id == data.volunteer_id).with_for_update()).scalar_one_or_none()
+    if vol is None or vol.org_id not in p.coordinator_orgs:
+        raise invalid("Unknown volunteer", {"volunteer_id": "unknown"})
+    skill = db.execute(
+        select(VolunteerSkill).where(VolunteerSkill.volunteer_id == vol.id, VolunteerSkill.skill == data.skill)
+    ).scalar_one_or_none()
+    if skill is None or not skill.verified:
+        raise conflict("skill_not_verified", f"This volunteer has no verified '{data.skill}' skill.")
+    if not vol.available:
+        raise conflict("volunteer_unavailable", "This volunteer is not available.")
+    if inc.area_id is None or vol.area_id != inc.area_id:
+        raise conflict("outside_service_area", "This volunteer does not serve the incident's area.")
+    active = db.execute(
+        select(func.count()).select_from(Task).where(Task.assignee_id == vol.id, Task.state.in_(ACTIVE_TASK_STATES))
+    ).scalar_one()
+    if active >= vol.capacity:
+        raise conflict("at_capacity", "This volunteer has no remaining capacity.")
+    task = Task(incident_id=inc.id, need_id=need.id if need else None, assignee_id=vol.id, role=data.role,
+                kind="service" if (need and need.kind != "goods") else "delivery", skill=data.skill,
+                created_by=p.user_id, reason=data.reason)
+    db.add(task)
+    bump(vol)
+    db.flush()
+    if data.role == "primary":
+        inc.state = "ASSIGNED"
+    touch(db, inc, "assigned")
+    audit(db, p.user_id, "incident.assign", "task", task.id, version=inc.version, incident_id=inc.id,
+          reason=data.reason, volunteer_id=str(vol.id), role=data.role, skill=data.skill,
+          replaced_task=str(current.id) if current is not None and data.role == "primary" else None)
+    return task
+
+
+_TRANSITIONS = {
+    "accept": ({"assigned"}, "accepted"),
+    "decline": ({"assigned", "accepted"}, "declined"),
+    "start": ({"accepted"}, "in_progress"),
+    "complete": ({"accepted", "in_progress"}, "done"),
+    "request_reassignment": ({"assigned", "accepted", "in_progress"}, "reassign_requested"),
+}
+
+
+def transition(db: Session, p: Principal, task_id: uuid.UUID, data: TaskTransitionIn) -> Task:
+    t0 = db.get(Task, task_id)
+    if t0 is None:
+        raise not_found("task")
+    inc = lock_incident(db, t0.incident_id)
+    task = db.execute(select(Task).where(Task.id == task_id).with_for_update()).scalar_one()
+    if p.volunteer_id is None or task.assignee_id != p.volunteer_id:
+        raise not_found("task")
+    check_version(task, data.expected_version)
+    allowed, target = _TRANSITIONS[data.action]
+    if task.state not in allowed:
+        raise conflict("invalid_transition", f"Cannot {data.action} a task that is {task.state}.")
+    if data.action in ("decline", "request_reassignment") and not data.reason:
+        raise invalid("A reason is required", {"reason": "required"})
+    if data.action == "complete" and not data.outcome:
+        raise invalid("Record the outcome", {"outcome": "required"})
+    now = utcnow()
+    task.state = target
+    task.updated_at = now
+    if data.reason:
+        task.reason = data.reason
+    if data.action == "accept":
+        task.accepted_at = now
+    elif data.action == "start":
+        task.started_at = now
+    elif data.action == "complete":
+        task.completed_at = now
+        task.outcome = data.outcome
+    bump(task)
+    if task.role == "primary":
+        if data.action == "accept" and inc.state == "ASSIGNED":
+            inc.state = "ACCEPTED"
+        elif data.action == "start" and inc.state in ("ASSIGNED", "ACCEPTED"):
+            inc.state = "IN_PROGRESS"
+        elif data.action == "decline" and inc.state in ("ASSIGNED", "ACCEPTED"):
+            inc.state = "TRIAGED"
+        elif data.action == "request_reassignment":
+            inc.needs_review = True
+            inc.review_note = "Responder requested reassignment."
+    touch(db, inc, f"task_{data.action}")
+    audit(db, p.user_id, f"task.{data.action}", "task", task.id, version=task.version, incident_id=inc.id,
+          reason=data.reason, outcome_recorded=bool(data.outcome))
+    return task
+
+
+def my_tasks(db: Session, p: Principal) -> list[dict[str, Any]]:
+    if p.volunteer_id is None:
+        raise AppError(403, "forbidden", "volunteer access required")
+    tasks = db.execute(
+        select(Task).where(Task.assignee_id == p.volunteer_id).order_by(
+            Task.state.in_(ACTIVE_TASK_STATES).desc(), Task.created_at.desc())
+    ).scalars().all()
+    from ..models import Item
+
+    items = {i.id: i for i in db.execute(select(Item)).scalars()}
+    areas = {a.id: a for a in db.execute(select(Area)).scalars()}
+    out = []
+    for t in tasks:
+        inc = db.get(Incident, t.incident_id)
+        assert inc is not None
+        needs = db.execute(
+            select(Need).where(Need.incident_id == inc.id, Need.review_status == "confirmed")
+            .order_by(Need.created_at, Need.id)
+        ).scalars().all()
+        if t.need_id:
+            needs = [n for n in needs if n.id == t.need_id]
+        qty = quantities_for(db, list(needs))
+        area = areas.get(inc.area_id) if inc.area_id else None
+        out.append({
+            "id": t.id, "state": t.state, "role": t.role, "kind": t.kind, "skill": t.skill,
+            "reason": t.reason, "outcome": t.outcome, "version": t.version, "created_at": t.created_at,
+            "incident": {
+                "id": inc.id, "public_ref": inc.public_ref, "state": inc.state,
+                "severity": inc.reviewed_severity, "landmark": inc.landmark,
+                "area": {"name": area.name, "name_ar": area.name_ar} if area else None,
+                "cancellation_status": inc.cancellation_status,
+            },
+            "needs": [serialize_need(n, qty[n.id], items) for n in needs],
+            "reservations": _reservations_view(db, [n.id for n in needs]),
+        })
+    return out
+
+
+def patch_me(db: Session, p: Principal, data: VolunteerPatchIn) -> Volunteer:
+    if p.volunteer_id is None:
+        raise AppError(403, "forbidden", "volunteer access required")
+    vol = db.execute(select(Volunteer).where(Volunteer.id == p.volunteer_id).with_for_update()).scalar_one()
+    check_version(vol, data.expected_version)
+    if data.available is not None:
+        vol.available = data.available
+    if data.capacity is not None:
+        vol.capacity = data.capacity
+    if data.area_id is not None:
+        if db.get(Area, data.area_id) is None:
+            raise invalid("Unknown area", {"area_id": "unknown"})
+        vol.area_id = data.area_id
+    bump(vol)
+    audit(db, p.user_id, "volunteer.update", "volunteer", vol.id, version=vol.version,
+          available=vol.available, capacity=vol.capacity)
+    return vol
+
+
+def verify_skill(db: Session, p: Principal, volunteer_id: uuid.UUID, skill: str) -> VolunteerSkill:
+    if skill not in SKILLS:
+        raise invalid("Unknown skill", {"skill": ", ".join(SKILLS)})
+    vol = db.execute(select(Volunteer).where(Volunteer.id == volunteer_id).with_for_update()).scalar_one_or_none()
+    if vol is None:
+        raise not_found("volunteer")
+    p.require_coordinator(vol.org_id)
+    row = db.execute(
+        select(VolunteerSkill).where(VolunteerSkill.volunteer_id == vol.id, VolunteerSkill.skill == skill)
+    ).scalar_one_or_none()
+    if row is None:
+        row = VolunteerSkill(volunteer_id=vol.id, skill=skill)
+        db.add(row)
+    row.verified = True
+    row.verified_by = p.user_id
+    row.verified_at = utcnow()
+    bump(vol)
+    audit(db, p.user_id, "volunteer.verify_skill", "volunteer", vol.id, version=vol.version, skill=skill)
+    return row

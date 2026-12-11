@@ -1,0 +1,77 @@
+"""Container start-up: wait for PostgreSQL, run migrations once, seed demo data once.
+
+Serialised with a PostgreSQL advisory lock so several app replicas cannot race. Never contacts
+an inference provider: start-up does not depend on provider availability.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import time
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, text
+
+from .config import get_settings
+
+log = logging.getLogger("relief.bootstrap")
+LOCK_ID = 7_202_6
+
+
+def alembic_config() -> Config:
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cfg = Config(os.path.join(here, "alembic.ini"))
+    cfg.set_main_option("script_location", os.path.join(here, "alembic"))
+    return cfg
+
+
+def migrate(url: str) -> None:
+    engine = create_engine(url, future=True)
+    with engine.connect() as conn:
+        conn.execute(text("select pg_advisory_lock(:k)"), {"k": LOCK_ID})
+        try:
+            cfg = alembic_config()
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, "head")
+            conn.commit()
+        finally:
+            conn.execute(text("select pg_advisory_unlock(:k)"), {"k": LOCK_ID})
+            conn.commit()
+    engine.dispose()
+
+
+def wait_for_db(url: str, attempts: int = 60) -> None:
+    engine = create_engine(url, future=True)
+    for i in range(attempts):
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("select 1"))
+            engine.dispose()
+            return
+        except Exception:
+            log.info("waiting for database (%s/%s)", i + 1, attempts)
+            time.sleep(1)
+    raise SystemExit("database not reachable")
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    s = get_settings()
+    wait_for_db(s.database_url)
+    migrate(s.database_url)
+    log.info("migrations applied")
+    if s.app_mode == "demo":
+        from .db import transaction
+        from .seed import seed_demo
+
+        with transaction() as db:
+            db.execute(text("select pg_advisory_xact_lock(:k)"), {"k": LOCK_ID + 1})
+            created = seed_demo(db)
+        log.info("demo seed %s", "created" if created else "already present")
+
+
+if __name__ == "__main__":
+    main()
+    sys.exit(0)

@@ -1,0 +1,52 @@
+# Connected Relief: two core containers (app, db) plus an optional private inference profile.
+# Prepare secrets first:  python scripts/init_demo.py
+# Start:                  docker compose up --build        → http://localhost:8000
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: relief
+      POSTGRES_DB: relief
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run python scripts/init_demo.py first}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relief -d relief"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    # No published port: the database stays private to the Compose network.
+
+  app:
+    build:
+      context: .
+      target: app
+    image: connected-relief-app:local
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://relief:${POSTGRES_PASSWORD}@db:5432/relief
+      TEST_DATABASE_URL: postgresql+psycopg://relief:${POSTGRES_PASSWORD}@db:5432/relief_test
+      STATIC_DIR: /app/static
+    ports:
+      - "${APP_PORT:-8000}:8000"
+
+  # Optional self-hosted model: docker compose --profile local-llm up -d
+  # Put the GGUF weights at ./models/relief.gguf and set LLM_MODE=local in .env.
+  llm:
+    profiles: ["local-llm"]
+    image: ghcr.io/ggml-org/llama.cpp:server
+    command: ["-m", "/models/relief.gguf", "--alias", "relief-local", "--host", "0.0.0.0", "--port", "8080"]
+    volumes:
+      - ./models:/models:ro
+    expose:
+      - "8080"
+    # Inference port is intentionally not published.
+
+volumes:
+  pgdata:

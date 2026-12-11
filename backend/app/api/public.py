@@ -1,0 +1,168 @@
+"""Health, authentication, public intake, reference lists and the offline gateway routes."""
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, Request, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
+from ..adapters import llm
+from ..adapters.mesh_codec import MAX_EVENT_BYTES, get_codec
+from ..config import get_settings
+from ..db import get_db
+from ..errors import AppError
+from ..models import Area
+from ..schemas import IntakeIn, LoginIn, MeOut, PreviewIn, ReceiptOut, SignupIn
+from ..security import rate_limiter
+from ..services import auth as auth_svc
+from ..services import incidents as inc_svc
+from ..services import mesh as mesh_svc
+from ..services.auth import Principal
+from ..services.reports import list_organizations
+from .deps import COOKIE, client_id, optional_principal, principal, tx
+
+router = APIRouter()
+
+
+@router.get("/health", tags=["system"])
+def health(db: Session = Depends(get_db)) -> dict[str, Any]:
+    try:
+        db.execute(text("select 1"))
+        database = "ok"
+    except Exception:
+        database = "unavailable"
+    s = get_settings()
+    ep = llm.resolve_endpoint(s)
+    return {
+        "status": "ok" if database == "ok" else "degraded",
+        "database": database,
+        "inference": "manual" if isinstance(ep, str) else ep.provider,
+        "inference_note": ep if isinstance(ep, str) else None,
+        "mesh_codec": "configured" if get_codec() else "unavailable",
+        "mode": s.app_mode,
+    }
+
+
+# --------------------------------------------------------------------------- auth
+
+
+def _me(p: Principal) -> MeOut:
+    return MeOut(user_id=p.user_id, login=p.login, display_name=p.display_name, roles=p.roles(),
+                 coordinator_orgs=sorted(p.coordinator_orgs, key=str), volunteer_id=p.volunteer_id,
+                 csrf_token=p.csrf_token)
+
+
+@router.post("/auth/login", response_model=MeOut, tags=["auth"])
+def login(data: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)) -> MeOut:
+    rate_limiter.check("login", f"{client_id(request)}:{data.login.lower()}", 10, 60)
+    with tx(db):
+        token, row, user = auth_svc.login(db, data.login, data.password)
+    s = get_settings()
+    response.set_cookie(COOKIE, token, httponly=True, samesite="lax", secure=s.secure_cookies,
+                        max_age=s.session_hours * 3600, path="/")
+    return _me(auth_svc.load_principal(db, user, row.csrf_token))
+
+
+@router.post("/auth/logout", tags=["auth"])
+def logout(request: Request, response: Response, p: Principal = Depends(principal),
+           db: Session = Depends(get_db)) -> dict[str, str]:
+    with tx(db):
+        auth_svc.logout(db, request.cookies.get(COOKIE))
+    response.delete_cookie(COOKIE, path="/")
+    return {"status": "signed_out"}
+
+
+@router.get("/auth/me", response_model=MeOut, tags=["auth"])
+def me(p: Principal = Depends(principal)) -> MeOut:
+    return _me(p)
+
+
+@router.post("/auth/signup", tags=["auth"], status_code=201)
+def signup(data: SignupIn, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+    rate_limiter.check("signup", client_id(request), 5, 60)
+    with tx(db):
+        user = auth_svc.signup_volunteer(db, data.login, data.display_name, data.password, data.org_id)
+    return {"user_id": user.id, "status": "pending_approval"}
+
+
+# --------------------------------------------------------------------------- reference data
+
+
+@router.get("/areas", tags=["reference"])
+def areas(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    return [{"id": a.id, "name": a.name, "name_ar": a.name_ar}
+            for a in db.execute(select(Area).order_by(Area.name)).scalars()]
+
+
+@router.get("/organizations", tags=["reference"])
+def organizations(db: Session = Depends(get_db),
+                  p: Principal | None = Depends(optional_principal)) -> list[dict[str, Any]]:
+    return list_organizations(db, include_pending=bool(p and p.is_admin))
+
+
+# --------------------------------------------------------------------------- public intake
+
+
+@router.post("/intake/preview", tags=["intake"])
+def intake_preview(data: PreviewIn, request: Request) -> dict[str, Any]:
+    """Temporary interpretation only. Zero operational writes; failures return manual entry."""
+    rate_limiter.check("preview", client_id(request), 20, 60)
+    return llm.interpret(data.text).as_dict()
+
+
+@router.post("/intake/requests", response_model=ReceiptOut, status_code=201, tags=["intake"])
+def intake_request(data: IntakeIn, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+    rate_limiter.check("intake", client_id(request), 30, 60)
+    with tx(db):
+        return inc_svc.create_web_request(db, data)
+
+
+# --------------------------------------------------------------------------- offline gateway
+
+
+def _require_codec():
+    codec = get_codec()
+    if codec is None:
+        raise AppError(503, "mesh_codec_unavailable",
+                       "Network mesh ingestion is disabled until the team codec and trust keys are "
+                       "installed. Use the verified fixture for tests and demos.")
+    return codec
+
+
+@router.post("/mesh/events", tags=["mesh"])
+async def mesh_event(request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+    codec = _require_codec()
+    body = await request.body()
+    if len(body) > MAX_EVENT_BYTES:
+        raise AppError(413, "event_too_large", "Event exceeds the size bound.")
+    try:
+        event = codec.decode_and_verify(body)
+    except Exception:
+        raise AppError(400, "invalid_event", "Event failed verification.")
+    with tx(db):
+        return mesh_svc.ingest_verified_event(db, event, codec)
+
+
+class MeshKey(BaseModel):
+    owner_fingerprint: str = Field(max_length=128)
+    request_id: str = Field(max_length=128)
+
+
+class MeshUpdatesIn(BaseModel):
+    incident_keys: list[MeshKey] = Field(max_length=32)
+    cursor: int = 0
+
+
+@router.post("/mesh/updates", tags=["mesh"])
+def mesh_updates(data: MeshUpdatesIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+    _require_codec()
+    return mesh_svc.relay_updates(db, [(k.owner_fingerprint, k.request_id) for k in data.incident_keys],
+                                  data.cursor)
+
+
+@router.get("/mesh/trust-directory", tags=["mesh"])
+def trust_directory() -> Response:
+    codec = _require_codec()
+    return Response(codec.trust_directory(), media_type="application/cbor")

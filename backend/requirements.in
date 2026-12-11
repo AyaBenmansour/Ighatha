@@ -1,0 +1,13 @@
+# Top-level dependencies. The fully pinned lockfile is requirements.lock
+# (regenerate with: scripts/lock_backend.sh).
+fastapi==0.115.6
+uvicorn==0.34.0
+pydantic==2.10.4
+sqlalchemy==2.0.36
+alembic==1.14.0
+psycopg[binary]==3.2.3
+argon2-cffi==23.1.0
+httpx==0.28.1
+numpy==2.2.1
+scipy==1.14.1
+pytest==8.3.4

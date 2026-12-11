@@ -1,0 +1,5 @@
+# Override for the browser test stack: model off (never calls a provider), separate project/volume.
+services:
+  app:
+    environment:
+      LLM_MODE: "off"

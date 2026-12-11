@@ -1,0 +1,8 @@
+# Override for the "internet blocked after build" check. The default network becomes internal:
+# containers reach each other (app ↔ db) but have no route to the internet.
+#   docker compose -f docker-compose.yml -f docker-compose.offline.yml run --rm app python -m pytest
+# Note: Docker does not publish ports on internal networks, so use this override for in-container
+# test runs, not for browsing.
+networks:
+  default:
+    internal: true
